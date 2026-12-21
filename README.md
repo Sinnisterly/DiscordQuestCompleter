@@ -17,7 +17,8 @@ touched.
 
 ## Requirements
 
-Windows 10 or later. Steam is not required.
+Windows 10 or later, with either the Electron Discord client or the beta
+Phoenix client. Steam is not required.
 
 ## Getting it
 
@@ -57,8 +58,11 @@ steps in the app.
 counts several games at once, so they all progress together. Any quest you
 have not accepted yet is accepted for you first, as long as Discord's Quests
 page is open. A quest can only progress from this PC when the platform
-dropdown on its card says Desktop, so any quest set to a console is switched
-to Desktop too. A quest that still is not accepted or not on Desktop is not
+dropdown on its card says Desktop, so any quest set to a console or still
+waiting for a platform choice is switched to Desktop too. On the Phoenix
+client Discord comes to the front for a moment while this happens, then focus
+goes back to where it was. A quest that still is not accepted or not on
+Desktop is not
 launched, and the app tells you which one and why. Each game runs its own stand-in, since Discord detects each one.
 Discord only counts a game that has a window, so each stand-in has a tiny one
 parked off-screen, and one countdown window covers the whole group. Each game
@@ -151,7 +155,7 @@ Settings.
 
 ### If the quest does not progress
 
-First check the quest card in Discord: the dropdown next to Quest Accepted
+First check the quest card in Discord: the platform dropdown on the card
 must say Desktop. Launch and Launch all switch it for you while the Quests page
 is open. A run that stops early or fails to start stays on the Sessions page
 with a **Retry** button, and a launch that fails offers Retry too.
@@ -248,6 +252,10 @@ Delta Force for 15 minutes and win 840 Orbs". The program reads the game
 name, reward and end date from that text. Nothing is sent anywhere, and no
 login is involved.
 
+Both the older Electron client and the newer beta Phoenix client are
+supported. The app checks which one is running on its own, so there is
+nothing to change in Settings.
+
 - **Detect from Discord** on the Quests page reads it once.
 - **Watch Discord for quests** in Settings (on by default) checks every 10
   seconds whether the Quests page is open, and reads it when it is, at most
@@ -265,6 +273,15 @@ item and say "no orbs".
 "Play" quests become cards you can launch. A quest for a game on a platform,
 such as "Illegal Soccer on Roblox", runs the platform itself, since that is
 what Discord counts.
+
+Quests that say "Play any of these select games" are handled as well. When
+you press **Detect from Discord** (or during a background check), the app
+opens the Eligible Games list on the card, reads the qualifying games, closes
+the list again and caches it. Passive watching uses that cache so it does not
+pop windows open while you are looking at Discord. From the eligible list,
+the app picks the best unused detectable game (preferring a verified path),
+keeps the quest's own name on the card, and lists every qualifying game under
+**Options** in the game's notes.
 
 Quests with a **Launch Quest** button in Discord are activities that run
 inside Discord, so there is nothing for this app to stand in for. They are

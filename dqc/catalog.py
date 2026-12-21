@@ -66,6 +66,7 @@ class Game:
     quest_progress: int | None = None   # percent, read from Discord
     quest_platform: str | None = None   # None when the card has no dropdown
     quest_minutes: int | None = None    # how long the quest asks you to play
+    quest_eligible: list[str] = field(default_factory=list)
 
     @property
     def wrong_platform(self) -> bool:
@@ -181,6 +182,7 @@ def _apply(games: list[Game], active: dict) -> None:
         game.quest_progress = quest.progress if quest else None
         game.quest_platform = quest.platform if quest else None
         game.quest_minutes = quest.minutes if quest else None
+        game.quest_eligible = list(quest.games or []) if quest else []
         game.quest_ends = quest.until.isoformat() if quest and quest.until else None
         game.quest_source = quest.source if quest else None
 

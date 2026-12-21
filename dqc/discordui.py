@@ -1,7 +1,7 @@
 """Read the quests shown on the Quests page of the running Discord app.
 
 Discord's quest API needs an account token, which this app never asks for.
-The desktop client is a Chromium app, though, and it exposes what it draws
+Both the Electron client and the newer Phoenix client expose what they draw
 to Windows UI Automation, the interface screen readers use. When the user has
 the Quests page open, every quest card is in that tree as plain text: the
 game is a link inside "Play <game> for 15 minutes and win ...".
@@ -13,10 +13,11 @@ Two layers:
 - parse_quests() works only on Node objects, so it can be tested against
   a saved tree without Discord running.
 
-Matching relies on class name prefixes such as "questTile_" and on the shape
-of the text, never on the build-specific hash after the underscore, so a
-Discord update is less likely to break it. If it does break, the result is
-an empty list and a reason, not a crash.
+Electron exposes CSS class prefixes such as "questTile_". Phoenix leaves
+class names empty and exposes ARIA roles, automation IDs and selection state
+instead. Both are handled automatically, and neither relies on build-specific
+hashes, so a Discord update is less likely to break it. If it does break,
+the result is an empty list and a reason, not a crash.
 """
 
 from __future__ import annotations
@@ -30,7 +31,20 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 
 QUESTS_TITLE = 'Quests - Discord'
-DISCORD_EXES = {'discord.exe', 'discordptb.exe', 'discordcanary.exe'}
+DISCORD_EXES = {'discord.exe', 'discordptb.exe', 'discordcanary.exe', 'discorddevelopment.exe'}
+
+CLIENT_ELECTRON = 'electron'
+CLIENT_PHOENIX = 'phoenix'
+CLIENT_UNKNOWN = 'unknown'
+_PHOENIX_WINDOW_CLASS = 'Zed::Window'
+_ELECTRON_WINDOW_PREFIX = 'Chrome_WidgetWin'
+
+# Class name prefix (Electron) and automation id prefix (Phoenix) of the
+# platform dropdown on an accepted card. Its name is the platform the quest
+# is tracked on: "Desktop", "Xbox", "PlayStation".
+PLATFORM_CLASS = 'platformSelector'
+PLATFORM_AUTO_ID = 'quest-tile-platform-'
+_PLATFORM_WORDS = {'desktop', 'console', 'mobile', 'pc', 'xbox', 'playstation'}
 
 # Chromium builds its accessibility tree on demand. The first request after
 # a while returns only the window frame.
@@ -62,6 +76,11 @@ class Node:
     cls: str
     type: str
     children: list['Node'] = field(default_factory=list)
+    auto_id: str = ''
+    role: str = ''
+    aria_props: str = ''
+    selected: bool = False
+    framework: str = ''
 
     def walk(self):
         stack = [self]
@@ -72,6 +91,16 @@ class Node:
 
     def to_dict(self) -> dict:
         out = {'n': self.name, 'c': self.cls, 't': self.type}
+        if self.auto_id:
+            out['a'] = self.auto_id
+        if self.role:
+            out['r'] = self.role
+        if self.aria_props:
+            out['p'] = self.aria_props
+        if self.selected:
+            out['s'] = True
+        if self.framework:
+            out['f'] = self.framework
         if self.children:
             out['k'] = [child.to_dict() for child in self.children]
         return out
@@ -83,6 +112,11 @@ class Node:
             cls=data.get('c', ''),
             type=data.get('t', ''),
             children=[cls.from_dict(k) for k in data.get('k', [])],
+            auto_id=data.get('a', ''),
+            role=data.get('r', ''),
+            aria_props=data.get('p', ''),
+            selected=bool(data.get('s', False)),
+            framework=data.get('f', ''),
         )
 
 
@@ -105,6 +139,8 @@ class DetectedQuest:
     orbs: int | None = None       # None when the reward is an item, not orbs
     ends: dt.date | None = None
     minutes: int | None = None
+    games: list[str] = field(default_factory=list)
+    select_label: str = ''
 
 
 @dataclass
@@ -113,6 +149,57 @@ class Scan:
     ok: bool                      # False when the page could not be read
     reason: str = ''
     balance: int | None = None    # orbs you hold, from the button at the top
+    client: str = CLIENT_UNKNOWN
+
+
+# ------------------------------------------------------------------ client detection
+
+def _is_electron_tile(node: Node) -> bool:
+    return 'questTile_' in node.cls
+
+
+def _is_phoenix_tile(node: Node) -> bool:
+    return node.type == 'Group' and node.role.lower() == 'article' and bool(node.name.strip())
+
+
+def _is_tile(node: Node) -> bool:
+    return _is_electron_tile(node) or _is_phoenix_tile(node)
+
+
+def _find_tiles(root: Node) -> list[Node]:
+    electron = [n for n in root.walk() if _is_electron_tile(n)]
+    if electron:
+        return electron
+    return [n for n in root.walk() if _is_phoenix_tile(n)]
+
+
+def client_kind(root: Node) -> str:
+    """Identify whether a snapshot came from Electron or Phoenix Discord."""
+    if root.cls == _PHOENIX_WINDOW_CLASS or root.framework.lower() == 'accesskit':
+        return CLIENT_PHOENIX
+    if root.cls.startswith(_ELECTRON_WINDOW_PREFIX) or root.framework.lower() == 'chrome':
+        return CLIENT_ELECTRON
+    has_phoenix = False
+    for node in root.walk():
+        if _is_electron_tile(node):
+            return CLIENT_ELECTRON
+        if _is_phoenix_tile(node):
+            has_phoenix = True
+    return CLIENT_PHOENIX if has_phoenix else CLIENT_UNKNOWN
+
+
+def _is_platform_button(cls: str, auto_id: str = '', aria_props: str = '', name: str = '') -> bool:
+    if PLATFORM_CLASS in cls or PLATFORM_AUTO_ID in auto_id:
+        return True
+    return 'haspopup=listbox' in aria_props.lower() and name.strip().lower() in _PLATFORM_WORDS
+
+
+def _is_aria_current(aria_props: str) -> bool:
+    for part in (aria_props or '').lower().split(';'):
+        key, _, val = part.strip().partition('=')
+        if key.strip() == 'current' and val.strip() not in ('', 'false'):
+            return True
+    return False
 
 
 # ------------------------------------------------------------------ parsing
@@ -133,6 +220,7 @@ def _play_link(tile: Node) -> tuple[str, str] | None:
     """Find "Play " + link + " for N minutes ..." and return (game, rest)."""
     for node in tile.walk():
         kids = node.children
+        # Electron: "Play ", link, and the rest are sibling nodes.
         for i in range(len(kids) - 1):
             first, link = kids[i], kids[i + 1]
             if (
@@ -143,6 +231,16 @@ def _play_link(tile: Node) -> tuple[str, str] | None:
             ):
                 rest = kids[i + 2].name if i + 2 < len(kids) else ''
                 return link.name.strip(), rest
+        # Phoenix: the link sits inside the full description Text node.
+        if node.type == 'Text':
+            text = node.name.strip()
+            if text.lower().startswith('play '):
+                after_play = text[5:].lstrip()
+                for child in kids:
+                    if child.type == 'Hyperlink' and child.name.strip():
+                        game = child.name.strip()
+                        if after_play.lower().startswith(game.lower()):
+                            return game, after_play[len(game):]
     return None
 
 
@@ -173,19 +271,108 @@ def _tidy_title(heading: str) -> str:
     return ' '.join(words)
 
 
+def _play_select(tile: Node) -> tuple[str, str] | None:
+    """Find "Play any of <button> for N minutes ..." and return (label, rest)."""
+    for node in tile.walk():
+        kids = node.children
+        # Electron: "Play any of ", Button(label), and the rest are siblings.
+        for i in range(len(kids) - 1):
+            first, btn = kids[i], kids[i + 1]
+            if (
+                first.type == 'Text'
+                and first.name.strip().lower().startswith('play ')
+                and btn.type == 'Button'
+                and btn.name.strip()
+            ):
+                label = btn.name.strip()
+                rest = kids[i + 2].name if i + 2 < len(kids) else ''
+                if _MINUTES_RE.search(rest) or 'select games' in label.lower():
+                    return label, rest
+        # Phoenix: the Button sits inside the full description Text node.
+        if node.type == 'Text':
+            text = node.name.strip()
+            if text.lower().startswith('play '):
+                for child in kids:
+                    if child.type == 'Button' and child.name.strip():
+                        label = child.name.strip()
+                        idx = text.lower().find(label.lower(), 5)
+                        if idx >= 5:
+                            return label, text[idx + len(label):]
+    return None
+
+
+def _is_window_chrome(node: Node) -> bool:
+    return node.auto_id.startswith('win-') or (
+        node.type == 'Button' and node.name.strip().lower() in {'minimize', 'maximize', 'restore'}
+    )
+
+
+def parse_eligible_games(root: Node) -> list[str]:
+    """Read game names from an open Eligible Games modal."""
+    parents: dict[int, Node] = {}
+    heading = None
+    for node in root.walk():
+        for child in node.children:
+            parents[id(child)] = node
+        if heading is None and node.type == 'Text' and node.name.strip().lower() == 'eligible games':
+            heading = node
+    if heading is None:
+        return []
+
+    child = heading
+    anc = parents.get(id(child))
+    while anc is not None:
+        # Phoenix places modal elements directly under Window after the main Pane.
+        if anc.type == 'Window':
+            try:
+                start = anc.children.index(child) + 1
+            except ValueError:
+                return []
+            games: list[str] = []
+            for sib in anc.children[start:]:
+                if _is_window_chrome(sib):
+                    break
+                if sib.type in ('Button', 'Hyperlink'):
+                    name = sib.name.strip()
+                    if name and name.lower() != 'close' and name not in games:
+                        games.append(name)
+            return games
+
+        # Electron nests the modal in its own container; stop before the quest list.
+        if any(_is_tile(n) for n in anc.walk()):
+            break
+        games = []
+        for n in anc.walk():
+            if n.type in ('Button', 'Hyperlink') and not _is_window_chrome(n):
+                name = n.name.strip()
+                if name and name.lower() != 'close' and name not in games:
+                    games.append(name)
+        if games:
+            return games
+        child = anc
+        anc = parents.get(id(child))
+    return []
+
+
 def _parse_tile(tile: Node, today: dt.date) -> DetectedQuest | None:
     buttons = [n.name.strip() for n in tile.walk() if n.type == 'Button']
     if any(_CLAIMED_RE.match(b) for b in buttons):
         return None  # claimed: nothing left to do or tell
     finished = any(_DONE_RE.match(b) for b in buttons)
 
+    select_label = ''
     found = _play_link(tile)
     if found is not None:
         kind, (game, rest) = PLAY, found
-    elif any(b.lower() == 'launch quest' for b in buttons):
-        kind, game, rest = ACTIVITY, '', ''
     else:
-        return None  # a video quest, watched inside Discord
+        select = _play_select(tile)
+        if select is not None:
+            kind, game = PLAY, ''
+            select_label, rest = select
+        elif any(b.lower() == 'launch quest' for b in buttons):
+            kind, game, rest = ACTIVITY, '', ''
+        else:
+            return None  # a video quest, watched inside Discord
 
     ends = None
     progress = None
@@ -201,7 +388,11 @@ def _parse_tile(tile: Node, today: dt.date) -> DetectedQuest | None:
             progress = max(0, min(100, int(match.group(1))))
         # An accepted quest is tracked on one platform, chosen in a dropdown
         # on the card. Only Desktop counts a program running on this PC.
-        if node.type == 'Button' and PLATFORM_CLASS in node.cls and platform is None:
+        if (
+            node.type == 'Button'
+            and platform is None
+            and _is_platform_button(node.cls, node.auto_id, node.aria_props, node.name)
+        ):
             platform = node.name.strip() or None
 
     minutes = None
@@ -229,12 +420,15 @@ def _parse_tile(tile: Node, today: dt.date) -> DetectedQuest | None:
         platform=platform,
         accepted=not any(b.lower() == ACCEPT_LABEL.lower() for b in buttons),
         reward=reward, orbs=orbs, ends=ends, minutes=minutes,
+        select_label=select_label,
     )
 
 
 def _claimed_tab_selected(root: Node) -> bool:
     for node in root.walk():
-        if node.name.strip().lower() == 'claimed quests' and 'selected_' in node.cls:
+        if node.name.strip().lower() == 'claimed quests' and (
+            'selected_' in node.cls or (node.type == 'TabItem' and node.selected)
+        ):
             return True
     return False
 
@@ -246,12 +440,17 @@ def parse_quests(root: Node, today: dt.date | None = None) -> Scan:
     nothing for this app to show or do about them.
     """
     today = today or dt.date.today()
+    client = client_kind(root)
     if _claimed_tab_selected(root):
-        return Scan([], ok=False, reason='Discord is showing Claimed Quests. Switch to All Quests.')
+        return Scan(
+            [], ok=False,
+            reason='Discord is showing Claimed Quests. Switch to All Quests.',
+            client=client,
+        )
 
-    tiles = [n for n in root.walk() if 'questTile_' in n.cls]
+    tiles = _find_tiles(root)
     if not tiles:
-        return Scan([], ok=False, reason='No quest cards found on the page.')
+        return Scan([], ok=False, reason='No quest cards found on the page.', client=client)
 
     out: list[DetectedQuest] = []
     seen: set[str] = set()
@@ -264,7 +463,7 @@ def parse_quests(root: Node, today: dt.date | None = None) -> Scan:
             continue
         seen.add(key)
         out.append(quest)
-    return Scan(out, ok=True, balance=_balance(root))
+    return Scan(out, ok=True, balance=_balance(root), client=client)
 
 
 def _balance(root: Node) -> int | None:
@@ -284,6 +483,18 @@ _ON_PLATFORM_RE = re.compile(r'^(.+?)\s+on\s+(.+)$', re.IGNORECASE)
 ACTIVITY_REASON = 'Runs inside Discord. Press Launch Quest on the card in Discord.'
 
 
+def _resolve_game(name: str, exact):
+    game = exact(name)
+    if game is not None:
+        return game, None
+    match = _ON_PLATFORM_RE.match(name)
+    if match:
+        platform = exact(match.group(2))
+        if platform is not None:
+            return platform, name
+    return None, None
+
+
 def match_quests(found: list[DetectedQuest], exact) -> tuple[list[dict], list[dict]]:
     """Split detected quests into ones this app can run and ones it cannot.
 
@@ -291,6 +502,8 @@ def match_quests(found: list[DetectedQuest], exact) -> tuple[list[dict], list[di
     as "Illegal Soccer on Roblox" is credited for running the platform, so
     when the full name is unknown but the part after "on" is a known game,
     that game is used and the quest name is kept as the card title.
+
+    Multi-game quests pick the best unused game from their eligible list.
 
     Returns (entries, other) in the shapes quests.save_detected() takes.
     """
@@ -310,11 +523,44 @@ def match_quests(found: list[DetectedQuest], exact) -> tuple[list[dict], list[di
             other.append({'title': quest.title, 'reason': ACTIVITY_REASON, **common})
             continue
 
-        game, title = exact(quest.game), None
-        if game is None:
-            match = _ON_PLATFORM_RE.match(quest.game)
-            if match and exact(match.group(2)) is not None:
-                game, title = exact(match.group(2)), quest.game
+        if quest.select_label or quest.games:
+            candidates = quest.games if quest.games else [quest.title]
+            matched = []
+            any_known = False
+            for name in candidates:
+                game, _sub = _resolve_game(name, exact)
+                if game is not None:
+                    any_known = True
+                    if game.name.lower() not in used:
+                        matched.append(game)
+            if not matched:
+                if not quest.games:
+                    reason = 'Multiple games qualify. Press Detect from Discord to read the eligible games list.'
+                elif any_known:
+                    reason = 'All eligible games are already used by other quests above.'
+                else:
+                    sample = ', '.join(quest.games[:4]) + ('...' if len(quest.games) > 4 else '')
+                    reason = f'None of the eligible games ({sample}) are in Discord\'s list of detectable games.'
+                other.append({'title': quest.title, 'reason': reason, **common})
+                continue
+            best = min(
+                enumerate(matched),
+                key=lambda item: (
+                    not bool(item[1].detectable),
+                    not bool(item[1].is_verified),
+                    bool(item[1].requires),
+                    item[0],
+                ),
+            )[1]
+            used.add(best.name.lower())
+            title = quest.title if quest.title.lower() != best.name.lower() else None
+            entry = {'name': best.name, 'title': title, **common}
+            if quest.games:
+                entry['games'] = list(quest.games)
+            entries.append(entry)
+            continue
+
+        game, title = _resolve_game(quest.game, exact)
         if game is None or game.name.lower() in used:
             other.append({
                 'title': quest.game,
@@ -387,16 +633,49 @@ def _uia():
     return UIA, automation
 
 
+def window_client(hwnd: int) -> str:
+    """Identify whether a live Discord window is Electron or Phoenix."""
+    if sys.platform != 'win32' or not hwnd:
+        return CLIENT_UNKNOWN
+    buf = ctypes.create_unicode_buffer(256)
+    if not ctypes.windll.user32.GetClassNameW(hwnd, buf, 256):
+        return CLIENT_UNKNOWN
+    cls = buf.value
+    if cls == _PHOENIX_WINDOW_CLASS:
+        return CLIENT_PHOENIX
+    if cls.startswith(_ELECTRON_WINDOW_PREFIX):
+        return CLIENT_ELECTRON
+    return CLIENT_UNKNOWN
+
+
+def _uia_str(element, attr: str) -> str:
+    try:
+        return getattr(element, attr) or ''
+    except Exception:  # noqa: BLE001 - COM raises assorted errors
+        return ''
+
+
 def _copy(element, UIA) -> Node:
     """Convert a cached UIA element and its cached subtree into Nodes."""
     try:
         type_id = element.CachedControlType
     except Exception:  # noqa: BLE001 - COM raises assorted errors
         type_id = 0
+    try:
+        # Unsupported UIA properties return a truthy COM object, not False.
+        sel = element.GetCachedPropertyValue(UIA.UIA_SelectionItemIsSelectedPropertyId)
+        selected = isinstance(sel, bool) and sel
+    except Exception:  # noqa: BLE001
+        selected = False
     node = Node(
-        name=(element.CachedName or ''),
-        cls=(element.CachedClassName or ''),
+        name=_uia_str(element, 'CachedName'),
+        cls=_uia_str(element, 'CachedClassName'),
         type=_CONTROL_TYPES.get(type_id, str(type_id)),
+        auto_id=_uia_str(element, 'CachedAutomationId'),
+        role=_uia_str(element, 'CachedAriaRole').lower(),
+        aria_props=_uia_str(element, 'CachedAriaProperties'),
+        selected=selected,
+        framework=_uia_str(element, 'CachedFrameworkId'),
     )
     try:
         kids = element.GetCachedChildren()
@@ -423,6 +702,11 @@ def snapshot(hwnd: int) -> Node:
             UIA.UIA_NamePropertyId,
             UIA.UIA_ClassNamePropertyId,
             UIA.UIA_ControlTypePropertyId,
+            UIA.UIA_AutomationIdPropertyId,
+            UIA.UIA_AriaRolePropertyId,
+            UIA.UIA_AriaPropertiesPropertyId,
+            UIA.UIA_SelectionItemIsSelectedPropertyId,
+            UIA.UIA_FrameworkIdPropertyId,
         ):
             request.AddProperty(prop)
         request.TreeScope = UIA.TreeScope_Subtree
@@ -439,9 +723,7 @@ def snapshot(hwnd: int) -> Node:
 
 
 PLATFORM_CHOICE = 'Desktop'
-# Class name prefix of the platform dropdown on an accepted card. Its name is
-# the platform the quest is tracked on: "Desktop", "Xbox", "PlayStation".
-PLATFORM_CLASS = 'platformSelector'
+_PLATFORM_OPTION_NAMES = {'desktop', 'quest on desktop'}
 # Buttons that close a platform popup once Desktop is chosen.
 _CONFIRM_LABELS = {'accept quest', 'confirm', 'continue', 'accept', 'done', 'save'}
 # Control types a platform option may use: menu item, radio, list item,
@@ -469,27 +751,62 @@ def _wait_for(check, timeout: float = 3.0, step: float = 0.2):
         time.sleep(step)
 
 
+def _is_tile_element(element) -> bool:
+    try:
+        if 'questTile_' in _uia_str(element, 'CurrentClassName'):
+            return True
+        return (
+            element.CurrentControlType == 50026
+            and _uia_str(element, 'CurrentAriaRole').lower() == 'article'
+            and bool(_uia_str(element, 'CurrentName').strip())
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _tile_of(element, walker):
     """The quest card an element sits in, or None outside every card."""
     node = walker.GetParentElement(element)
-    while node and 'questTile_' not in (node.CurrentClassName or ''):
+    while node and not _is_tile_element(node):
         node = walker.GetParentElement(node)
     return node or None
 
 
-def _press(element, UIA, expand: bool = False) -> bool:
+def _scroll_into_view(element, window, UIA) -> None:
+    """Bring an element into the viewport before expanding it."""
+    try:
+        pattern = element.GetCurrentPattern(UIA.UIA_ScrollItemPatternId)
+        if pattern:
+            pattern.QueryInterface(UIA.IUIAutomationScrollItemPattern).ScrollIntoView()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        er = element.CurrentBoundingRectangle
+        wr = window.CurrentBoundingRectangle
+        if er.bottom <= wr.top or er.top >= wr.bottom:
+            element.SetFocus()
+            time.sleep(0.15)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _press(element, UIA, expand: bool = False, select: bool = False) -> bool:
     """Click an element the way a screen reader does. True if it worked.
 
     expand opens a dropdown instead of clicking it, where it supports that.
+    select prefers SelectionItem.Select for list options.
     """
     ways = []
     if expand:
         ways.append((UIA.UIA_ExpandCollapsePatternId, UIA.IUIAutomationExpandCollapsePattern, 'Expand'))
+    if select:
+        ways.append((UIA.UIA_SelectionItemPatternId, UIA.IUIAutomationSelectionItemPattern, 'Select'))
     ways += [
         (UIA.UIA_InvokePatternId, UIA.IUIAutomationInvokePattern, 'Invoke'),
         (UIA.UIA_LegacyIAccessiblePatternId, UIA.IUIAutomationLegacyIAccessiblePattern, 'DoDefaultAction'),
-        (UIA.UIA_SelectionItemPatternId, UIA.IUIAutomationSelectionItemPattern, 'Select'),
     ]
+    if not select:
+        ways.append((UIA.UIA_SelectionItemPatternId, UIA.IUIAutomationSelectionItemPattern, 'Select'))
     for pattern_id, interface, action in ways:
         try:
             pattern = element.GetCurrentPattern(pattern_id)
@@ -523,7 +840,7 @@ def _outside_tiles(window, automation, UIA, walker, names: set[str]) -> list:
 def _find_tile(window, automation, UIA, heading: str):
     """The quest card with this heading, found fresh since cards redraw."""
     for element in _named(window, automation, UIA, {heading}):
-        if 'questTile_' in (element.CurrentClassName or ''):
+        if _is_tile_element(element):
             return element
     return None
 
@@ -533,7 +850,12 @@ def _platform_dropdown(tile, automation, UIA):
     found = tile.FindAll(UIA.TreeScope_Descendants, is_button)
     for i in range(found.Length if found else 0):
         button = found.GetElement(i)
-        if PLATFORM_CLASS in (button.CurrentClassName or ''):
+        if _is_platform_button(
+            _uia_str(button, 'CurrentClassName'),
+            _uia_str(button, 'CurrentAutomationId'),
+            _uia_str(button, 'CurrentAriaProperties'),
+            _uia_str(button, 'CurrentName'),
+        ):
             return button
     return None
 
@@ -541,10 +863,10 @@ def _platform_dropdown(tile, automation, UIA):
 def _answer_popup(window, automation, UIA, walker) -> bool:
     """Pick Desktop in a platform popup, if one opened after Accept Quest."""
     options = _wait_for(lambda: [
-        e for e in _outside_tiles(window, automation, UIA, walker, {PLATFORM_CHOICE.lower()})
+        e for e in _outside_tiles(window, automation, UIA, walker, _PLATFORM_OPTION_NAMES)
         if e.CurrentControlType in _OPTION_TYPES
     ], timeout=1.5)
-    if not options or not _press(options[0], UIA):
+    if not options or not _press(options[0], UIA, select=True):
         return False
     time.sleep(0.4)
     for button in _outside_tiles(window, automation, UIA, walker, _CONFIRM_LABELS):
@@ -572,23 +894,45 @@ def _set_desktop(window, automation, UIA, walker, heading: str) -> str:
 
     for _attempt in range(2):
         tile, dropdown = current()
-        if dropdown is None or not _press(dropdown, UIA, expand=True):
+        if dropdown is None:
+            continue
+        _scroll_into_view(dropdown, window, UIA)
+        trigger_id = _uia_str(dropdown, 'CurrentAutomationId')
+        listbox_id = trigger_id[:-len('-trigger')] + '-listbox' if trigger_id.endswith('-trigger') else ''
+        already_open = False
+        try:
+            ec = dropdown.GetCurrentPattern(UIA.UIA_ExpandCollapsePatternId)
+            if ec:
+                already_open = ec.QueryInterface(UIA.IUIAutomationExpandCollapsePattern).CurrentExpandCollapseState == 1
+        except Exception:  # noqa: BLE001
+            pass
+        if not already_open and not _press(dropdown, UIA, expand=True):
             continue
 
-        # The list may open in a popup layer or inside the card.
+        # Phoenix scopes options to the trigger's own listbox; Electron uses a popup or inline list.
         def option():
+            if listbox_id:
+                lb = window.FindFirst(
+                    UIA.TreeScope_Descendants,
+                    automation.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, listbox_id),
+                )
+                if lb:
+                    return [
+                        e for e in _named(lb, automation, UIA, _PLATFORM_OPTION_NAMES)
+                        if e.CurrentControlType in _OPTION_TYPES
+                    ]
             outside = [
-                e for e in _outside_tiles(window, automation, UIA, walker, {PLATFORM_CHOICE.lower()})
+                e for e in _outside_tiles(window, automation, UIA, walker, _PLATFORM_OPTION_NAMES)
                 if e.CurrentControlType in _OPTION_TYPES
             ]
             inside = [
-                e for e in _named(tile, automation, UIA, {PLATFORM_CHOICE.lower()})
+                e for e in _named(tile, automation, UIA, _PLATFORM_OPTION_NAMES)
                 if e.CurrentControlType in _LIST_OPTION_TYPES
             ] if tile else []
             return outside or inside
 
         choices = _wait_for(option, timeout=3.0)
-        if not choices or not _press(choices[0], UIA):
+        if not choices or not _press(choices[0], UIA, select=True):
             continue
 
         def confirmed():
@@ -607,21 +951,29 @@ def prepare_quests(accept: set[str], desktop: set[str]) -> dict[str, str]:
     desktop: card headings whose platform dropdown should say Desktop. Every
     quest in accept is checked too, since accepting can set another platform.
 
-    This is the same as clicking in Discord. It works through UI Automation,
-    which screen readers use, so the window does not need to be in front and
-    the mouse is not moved. Returns {heading: outcome}, where outcome is
-    'ok' or 'stuck'. Confirm with a fresh scan(). Safe off the UI thread.
+    Works through UI Automation without moving the mouse. On Electron this
+    runs in the background; on Phoenix it brings Discord to the front briefly
+    and restores the previous window. Returns {heading: outcome}, where
+    outcome is 'ok' or 'stuck'. Confirm with a fresh scan(). Safe off the UI
+    thread.
     """
     hwnd = find_quests_window()
     if hwnd is None or not (accept or desktop):
         return {}
     import comtypes
     comtypes.CoInitialize()
+    user32 = ctypes.windll.user32
+    previous = user32.GetForegroundWindow()
+    focused = False
     results: dict[str, str] = {}
     try:
         UIA, automation = _uia()
         window = automation.ElementFromHandle(hwnd)
         walker = automation.RawViewWalker
+        if window_client(hwnd) == CLIENT_PHOENIX:
+            _give_focus_back(hwnd)
+            time.sleep(0.15)
+            focused = True
 
         for heading in sorted(accept):
             tile = _find_tile(window, automation, UIA, heading)
@@ -629,7 +981,11 @@ def prepare_quests(accept: set[str], desktop: set[str]) -> dict[str, str]:
                 b for b in (_named(tile, automation, UIA, {ACCEPT_LABEL}) if tile else [])
                 if b.CurrentControlType == 50000
             ]
-            if not buttons or not _press(buttons[0], UIA):
+            if not buttons:
+                results[heading] = 'stuck'
+                continue
+            _scroll_into_view(buttons[0], window, UIA)
+            if not _press(buttons[0], UIA):
                 results[heading] = 'stuck'
                 continue
 
@@ -653,15 +1009,14 @@ def prepare_quests(accept: set[str], desktop: set[str]) -> dict[str, str]:
             else:
                 results.setdefault(heading, 'ok')
     finally:
+        if focused:
+            _give_focus_back(previous)
         comtypes.CoUninitialize()
 
     stuck = {h for h, r in results.items() if r == 'stuck'}
     if stuck:
         save_debug(stuck)
     return results
-
-
-_PLATFORM_WORDS = {'desktop', 'console', 'mobile', 'pc', 'xbox', 'playstation'}
 
 
 def save_debug(headings: set[str]) -> None:
@@ -686,14 +1041,14 @@ def save_debug(headings: set[str]) -> None:
 
     def in_tile(node: Node) -> bool:
         while node is not None:
-            if 'questTile_' in node.cls:
+            if _is_tile(node):
                 return True
             node = parents.get(id(node))
         return False
 
     found = {'cards': [], 'popups': []}
     for node in root.walk():
-        if 'questTile_' in node.cls and node.name in headings:
+        if _is_tile(node) and node.name in headings:
             found['cards'].append(node.to_dict())
         elif node.name.strip().lower() in _PLATFORM_WORDS and not in_tile(node):
             area = node
@@ -819,9 +1174,21 @@ def _selected_link(window, automation, UIA, walker):
     for i in range(links.Length if links else 0):
         link = links.GetElement(i)
         parent = walker.GetParentElement(link)
-        classes = (link.CurrentClassName or '') + ' ' + ((parent.CurrentClassName or '') if parent else '')
+        classes = _uia_str(link, 'CurrentClassName') + ' ' + (
+            _uia_str(parent, 'CurrentClassName') if parent else ''
+        )
         if 'selected' in classes.lower():
             return link
+        if _is_aria_current(_uia_str(link, 'CurrentAriaProperties')) or (
+            parent and _is_aria_current(_uia_str(parent, 'CurrentAriaProperties'))
+        ):
+            return link
+        try:
+            pattern = link.GetCurrentPattern(UIA.UIA_SelectionItemPatternId)
+            if pattern and pattern.QueryInterface(UIA.IUIAutomationSelectionItemPattern).CurrentIsSelected:
+                return link
+        except Exception:  # noqa: BLE001
+            continue
     return None
 
 
@@ -842,34 +1209,194 @@ def background_scan() -> Scan:
     comtypes.CoInitialize()
     user32 = ctypes.windll.user32
     previous = user32.GetForegroundWindow()
+    client = window_client(hwnd)
+    is_phoenix = client == CLIENT_PHOENIX
     try:
         UIA, automation = _uia()
         window = automation.ElementFromHandle(hwnd)
         walker = automation.RawViewWalker
+        # Phoenix queues UIA Invoke() calls until the window has focus.
+        if is_phoenix:
+            _give_focus_back(hwnd)
+            time.sleep(0.15)
         back_to = _wait_for(lambda: _selected_link(window, automation, UIA, walker), timeout=3.0)
+        back_name = _uia_str(back_to, 'CurrentName') if back_to is not None else ''
         links = [e for e in _named(window, automation, UIA, {'quests'})
                  if e.CurrentControlType == 50005]   # hyperlink
         if not links or not _press(links[0], UIA):
-            return Scan([], ok=False, reason='Could not find the Quests link in Discord.')
+            return Scan([], ok=False, reason='Could not find the Quests link in Discord.', client=client)
         try:
             if not _wait_for(find_quests_window, timeout=8.0):
-                return Scan([], ok=False, reason='The Quests page did not open.')
+                return Scan([], ok=False, reason='The Quests page did not open.', client=client)
             result = _wait_for(lambda: (lambda s: s if s.ok else None)(scan()), timeout=15.0, step=0.5)
-            return result or Scan([], ok=False, reason='The Quests page did not finish loading.')
+            return result or Scan([], ok=False, reason='The Quests page did not finish loading.', client=client)
         finally:
-            # Always try to leave Discord as it was, even after a failure.
             if back_to is not None:
-                _press(back_to, UIA)
-                _wait_for(lambda: find_quests_window() is None, timeout=5.0)
-            _give_focus_back(previous)
+                if is_phoenix:
+                    _give_focus_back(hwnd)
+                    time.sleep(0.1)
+                pressed = _press(back_to, UIA)
+                gone = pressed and _wait_for(lambda: find_quests_window() is None, timeout=1.5)
+                if not gone and back_name:
+                    again = [e for e in _named(window, automation, UIA, {back_name})
+                             if e.CurrentControlType == 50005]
+                    if again:
+                        _press(again[0], UIA)
+                if not gone:
+                    _wait_for(lambda: find_quests_window() is None, timeout=5.0)
     except Exception as exc:  # noqa: BLE001 - COM errors vary; report, never crash
-        _give_focus_back(previous)
-        return Scan([], ok=False, reason=f'Could not read Discord: {exc}')
+        return Scan([], ok=False, reason=f'Could not read Discord: {exc}', client=client)
     finally:
+        _give_focus_back(previous)
         comtypes.CoUninitialize()
 
 
-def scan() -> Scan:
+ELIGIBLE_CACHE = 'eligible_games.json'
+
+
+def _load_eligible_cache() -> dict[str, list[str]]:
+    import json
+    from .appdirs import cache_dir
+    try:
+        data = json.loads((cache_dir() / ELIGIBLE_CACHE).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(k): [str(g) for g in v if g]
+        for k, v in data.items()
+        if isinstance(v, list) and v
+    }
+
+
+def _save_eligible_cache(cache: dict[str, list[str]]) -> None:
+    import json
+    from .appdirs import cache_dir
+    trimmed = dict(list(cache.items())[-200:])
+    target = cache_dir() / ELIGIBLE_CACHE
+    try:
+        tmp = target.with_suffix('.tmp')
+        tmp.write_text(json.dumps(trimmed, indent=1), encoding='utf-8')
+        tmp.replace(target)
+    except OSError:
+        pass
+
+
+def _is_window_close_button(button, walker) -> bool:
+    if _uia_str(button, 'CurrentAutomationId').startswith('win-'):
+        return True
+    try:
+        parent = walker.GetParentElement(button)
+        if parent and parent.CurrentControlType == 50037:  # TitleBar
+            return True
+    except Exception:  # noqa: BLE001
+        return True
+    return False
+
+
+def _close_eligible_modal(window, automation, UIA, walker) -> bool:
+    """Close an open Eligible Games modal without touching the window Close button."""
+    headings = [
+        e for e in _named(window, automation, UIA, {'eligible games'})
+        if e.CurrentControlType == 50020
+    ]
+    if not headings:
+        return False
+
+    node = headings[0]
+    while node is not None:
+        parent = walker.GetParentElement(node)
+        if parent is None:
+            break
+        if parent.CurrentControlType == 50032:  # Window (Phoenix flat modal)
+            sib = walker.GetNextSiblingElement(node)
+            while sib is not None:
+                aid = _uia_str(sib, 'CurrentAutomationId')
+                name = _uia_str(sib, 'CurrentName').strip().lower()
+                if aid.startswith('win-') or sib.CurrentControlType == 50037 or name in {'minimize', 'maximize', 'restore'}:
+                    break
+                if sib.CurrentControlType == 50000 and name == 'close' and not _is_window_close_button(sib, walker):
+                    return _press(sib, UIA)
+                sib = walker.GetNextSiblingElement(sib)
+            return False
+
+        # Electron nested modal container; never climb above the quest list.
+        if _is_tile_element(parent):
+            break
+        for btn in _named(parent, automation, UIA, {'close'}):
+            if btn.CurrentControlType == 50000 and not _is_window_close_button(btn, walker):
+                return _press(btn, UIA)
+        node = parent
+    return False
+
+
+def _resolve_multi_quests(hwnd: int, found: list[DetectedQuest], allow_open: bool) -> None:
+    """Fill eligible game lists for multi-game quests from cache or by opening the modal."""
+    multi = [q for q in found if q.select_label and not q.games]
+    if not multi:
+        return
+
+    cache = _load_eligible_cache()
+    for quest in multi:
+        cached = cache.get(quest.heading)
+        if cached:
+            quest.games = list(cached)
+
+    pending = [q for q in multi if not q.games]
+    if not pending or not allow_open:
+        return
+
+    import comtypes
+    comtypes.CoInitialize()
+    user32 = ctypes.windll.user32
+    previous = user32.GetForegroundWindow()
+    focused = False
+    dirty = False
+    try:
+        UIA, automation = _uia()
+        window = automation.ElementFromHandle(hwnd)
+        walker = automation.RawViewWalker
+        if window_client(hwnd) == CLIENT_PHOENIX:
+            _give_focus_back(hwnd)
+            time.sleep(0.15)
+            focused = True
+
+        if _close_eligible_modal(window, automation, UIA, walker):
+            _wait_for(lambda: not parse_eligible_games(snapshot(hwnd)), timeout=2.0)
+
+        for quest in pending:
+            tile = _find_tile(window, automation, UIA, quest.heading)
+            if tile is None:
+                continue
+            buttons = [
+                b for b in _named(tile, automation, UIA, {quest.select_label})
+                if b.CurrentControlType == 50000
+            ]
+            if not buttons:
+                continue
+            _scroll_into_view(buttons[0], window, UIA)
+            if not _press(buttons[0], UIA):
+                continue
+            games = _wait_for(lambda: parse_eligible_games(snapshot(hwnd)), timeout=3.0, step=0.25)
+            if _close_eligible_modal(window, automation, UIA, walker):
+                _wait_for(lambda: not parse_eligible_games(snapshot(hwnd)), timeout=2.0)
+            if games:
+                quest.games = list(games)
+                cache[quest.heading] = list(games)
+                dirty = True
+
+        if dirty:
+            _save_eligible_cache(cache)
+    except Exception:  # noqa: BLE001 - keep the rest of the scan
+        pass
+    finally:
+        if focused:
+            _give_focus_back(previous)
+        comtypes.CoUninitialize()
+
+
+def scan(resolve_multi: bool = True) -> Scan:
     """Find the Quests page and read it. Safe to call off the UI thread."""
     hwnd = find_quests_window()
     if hwnd is None:
@@ -877,5 +1404,12 @@ def scan() -> Scan:
     try:
         root = snapshot(hwnd)
     except Exception as exc:  # noqa: BLE001 - COM and ctypes errors vary
-        return Scan([], ok=False, reason=f'Could not read the Discord window: {exc}')
-    return parse_quests(root)
+        return Scan(
+            [], ok=False,
+            reason=f'Could not read the Discord window: {exc}',
+            client=window_client(hwnd),
+        )
+    result = parse_quests(root)
+    if result.ok:
+        _resolve_multi_quests(hwnd, result.quests, allow_open=resolve_multi)
+    return result

@@ -385,6 +385,8 @@ class Backend(QObject):
             notes.append(game.note)
         if game.is_template:
             notes.append('A new folder id is made for each launch.')
+        if game.quest_eligible:
+            notes.append('Eligible games: ' + ', '.join(game.quest_eligible) + '.')
 
         install = emulator.find_installed(game)
         placements = []
@@ -416,6 +418,7 @@ class Backend(QObject):
             'questSource': game.quest_source or '',
             'reward': game.quest_reward or '',
             'orbs': game.quest_orbs or 0,
+            'eligibleGames': list(game.quest_eligible),
         }
 
     @staticmethod
@@ -922,7 +925,7 @@ class Backend(QObject):
 
         def work():
             try:
-                result = discordui.scan()
+                result = discordui.scan(resolve_multi=manual)
             except Exception as exc:  # noqa: BLE001 - never let the thread die silently
                 result = discordui.Scan([], ok=False, reason=f'Could not read Discord: {exc}')
             self._scanDone.emit(result, manual)

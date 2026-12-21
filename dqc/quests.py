@@ -44,6 +44,7 @@ class Quest:
     progress: int | None = None   # percent done, as Discord's ring shows it
     platform: str | None = None   # platform the quest is tracked on, if shown
     minutes: int | None = None    # how long the quest asks you to play
+    games: list[str] | None = None  # eligible games for multi-game quests
     source: str = 'shared'
 
     @property
@@ -245,6 +246,7 @@ def load_detected() -> dict[str, Quest]:
             progress=raw.get('progress') if isinstance(raw.get('progress'), int) else None,
             platform=raw.get('platform') if isinstance(raw.get('platform'), str) else None,
             minutes=raw.get('minutes') if isinstance(raw.get('minutes'), int) else None,
+            games=[str(g) for g in raw.get('games') or [] if g] or None,
             source='discord',
         )
         if not quest.expired:
